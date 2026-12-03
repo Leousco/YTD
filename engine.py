@@ -17,7 +17,7 @@ CONFIG_DIR = Path.home() / ".streamgrab"
 HISTORY_FILE = CONFIG_DIR / "history.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 HISTORY_LIMIT = 10
-BATCH_LIMIT = 20
+BATCH_LIMIT = 100
 MAX_WORKERS = 2
 HEVC_FALLBACK_RATIO = 0.55
 M4A_Q = "M4A \ufffd Original"
@@ -70,8 +70,27 @@ def vid_of(url):
 
 def error_message(ex):
     message = str(ex).replace("ERROR: ", "").strip()
-    if re.search(r"\bdrm\b|digital rights management", message, re.I):
+    low = message.lower()
+    if re.search(r"\bdrm\b|digital rights management", low):
         return "DRM-protected media is not supported."
+    if re.search(r"private video|video is private|this video is private", low):
+        return "Private video"
+    if re.search(r"copyright|blocked on copyright grounds", low):
+        return "Blocked by copyright"
+    if re.search(r"available in your country|blocked.*(country|region)|geo.?restrict|region.?block|not made this video available", low):
+        return "Blocked in your region"
+    if re.search(r"age.?restricted|confirm your age|sign in|log in|login required|requires authentication|premium members|members.only|join this channel|channel members", low):
+        return "Age-restricted or sign-in required"
+    if re.search(r"video unavailable|has been removed|no longer available|deleted video|does not exist|http error 404", low):
+        return "Video unavailable or removed"
+    if re.search(r"hevc conversion failed", low):
+        return "HEVC conversion failed"
+    if re.search(r"ffmpeg.*not found|ffmpeg.*not installed|ffprobe.*not found|is ffmpeg installed", low):
+        return "ffmpeg not found"
+    if re.search(r"permission denied|access is denied|no space|disk full|read-only|errno 13|errno 28|winerror 5|winerror 112|oserror", low):
+        return "Disk or permission error"
+    if re.search(r"timed out|timeout|connection|network|temporary failure|getaddrinfo|ssl|http error 5\d\d|unable to download|connection reset|remote end closed", low):
+        return "Network error or timeout"
     return message[:180] or "Download failed"
 
 
@@ -167,8 +186,12 @@ class DownloadManager:
         self.lock = threading.RLock()
         self.changed = threading.Event()
         self.cancel_event = threading.Event()
+        self.closing = threading.Event()
         self.procs = set()
         self.job = None
+        self.queue = []
+        self.done = None
+        self.recent = []
         self.history = load_json(HISTORY_FILE, [])[:HISTORY_LIMIT]
         self.settings = load_json(SETTINGS_FILE, {})
         if len(load_json(HISTORY_FILE, [])) > HISTORY_LIMIT:
@@ -226,11 +249,19 @@ class DownloadManager:
         by_vid = {e.get("vid"): e for e in self.history if e.get("format") == keyfmt and os.path.exists(e.get("path", ""))}
         return [dict(url=u, entry=e) for u in urls if (e := by_vid.get(vid_of(u))) is not None]
 
-    def start(self, urls, fmt, quality, folder, hevc, force=False):
+    def _job(self, urls, fmt, quality, folder, hevc, titles=None):
+        titles = titles or {}
+        return {"id": os.urandom(8).hex(), "n": len(urls), "total": len(urls), "urls": urls, "fmt": fmt, "q": quality, "folder": folder, "hevc": hevc,
+                "titles": {u: titles[u] for u in urls if titles.get(u)},
+                "frac": [0.0]*len(urls), "done_b": [0]*len(urls), "total_b": [0]*len(urls), "speed": [0]*len(urls), "eta": [0]*len(urls),
+                "files": [{"url": u, "status": "Reading", "title": titles.get(u) or vid_of(u) or u, "duration": None, "size": None} for u in urls],
+                "failures": [], "started": 0, "ok": 0, "fail": 0, "cancelled": 0, "finished": False, "status": "Starting", "error": None, "last_path": None, "updated": 0}
+
+    def start(self, urls, fmt, quality, folder, hevc, force=False, titles=None):
         if quality == "M4A · Original": quality = M4A_Q
         urls = parse_urls("\n".join(urls))
         if not urls: raise ValueError("No valid HTTP(S) URLs")
-        if len(urls) > BATCH_LIMIT: raise ValueError("At most 20 links can be downloaded at once")
+        if len(urls) > BATCH_LIMIT: raise ValueError(f"At most {BATCH_LIMIT} links can be downloaded at once")
         if fmt not in ("MP3", "MP4"): raise ValueError("Invalid format")
         if quality not in (MP3_Q if fmt == "MP3" else MP4_Q): raise ValueError("Invalid quality")
         if hevc and fmt != "MP4": raise ValueError("HEVC is only available for MP4")
@@ -239,24 +270,69 @@ class DownloadManager:
         dups = self.duplicates(urls, fmt)
         if dups and not force: return {"duplicates": dups}
         with self.lock:
-            if self.job and not self.job["finished"]: raise ValueError("A download is already running")
+            job = self._job(urls, fmt, quality, folder, hevc, titles)
+            if self.job and not self.job["finished"]:
+                self.queue.append(job)
+                self.changed.set()
+                return {"queued": len(self.queue)}
             self.cancel_event.clear()
-            job = {"id": os.urandom(8).hex(), "n": len(urls), "urls": urls, "fmt": fmt, "q": quality, "folder": folder, "hevc": hevc,
-                   "frac": [0.0]*len(urls), "done_b": [0]*len(urls), "total_b": [0]*len(urls), "speed": [0]*len(urls), "eta": [0]*len(urls),
-                   "files": [{"url": u, "status": "Reading", "title": vid_of(u) or u, "duration": None, "size": None} for u in urls],
-                   "started": 0, "ok": 0, "fail": 0, "finished": False, "status": "Starting", "error": None, "last_path": None, "updated": 0}
             self.job = job
             self.changed.set()
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return {"job_id": job["id"]}
 
+    def expand(self, url):
+        url = (url or "").strip()
+        if not url: raise ValueError("No playlist URL provided")
+        opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "noplaylist": False, "skip_download": True}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as ex:
+            raise ValueError(error_message(ex))
+        items = []
+        for entry in info.get("entries") or []:
+            if not entry or entry.get("availability") in ("private", "deleted"): continue
+            title = entry.get("title") or ""
+            if title in ("[Private video]", "[Deleted video]"): continue
+            link = entry.get("url") or entry.get("webpage_url") or ""
+            if not link.startswith(("http://", "https://")):
+                vid = entry.get("id")
+                if not vid: continue
+                link = f"https://www.youtube.com/watch?v={vid}"
+            items.append({"url": link, "title": title or "Untitled", "duration": entry.get("duration")})
+        if not items: raise ValueError("Playlist is empty or unavailable")
+        return {"title": info.get("title") or "Playlist", "total": len(items), "items": items}
+
+    def queue_remove(self, job_id=None):
+        with self.lock:
+            if job_id is None:
+                removed = len(self.queue); self.queue = []
+            else:
+                before = len(self.queue); self.queue = [j for j in self.queue if j["id"] != job_id]; removed = before - len(self.queue)
+            self.changed.set()
+            return removed
+
+    def retry_failed(self, job_id):
+        with self.lock:
+            record = next((r for r in self.recent if r["id"] == job_id), None)
+            if not record: return None
+            urls = [f["url"] for f in record["failures"] if f.get("url")]
+            titles = {f["url"]: f.get("title") for f in record["failures"] if f.get("url") and f.get("title")}
+            titles.update({u: t for u, t in record.get("titles", {}).items() if u in urls and t})
+            fmt, quality, folder, hevc = record["fmt"], record["q"], record["folder"], record["hevc"]
+        if not urls: return {"retried": 0}
+        return self.start(urls, fmt, quality, folder, hevc, force=True, titles=titles)
+
     def snapshot(self):
         with self.lock:
-            if not self.job: return {"status": "Ready", "percent": 0, "files": []}
+            queue = [{"id": j["id"], "n": j["n"], "fmt": j["fmt"], "q": j["q"]} for j in self.queue]
+            done = dict(self.done) if self.done else None
+            if not self.job: return {"status": "Ready", "percent": 0, "files": [], "queue": queue, "done": done, "n": 0, "ok": 0, "fail": 0, "cancelled": 0, "failures": []}
             j = self.job
-            total = sum(j["total_b"]); done = sum(j["done_b"]); speed = sum(j["speed"]); eta = max(j["eta"], default=0)
-            return {"job_id": j["id"], "status": j["status"], "percent": round(sum(j["frac"])/j["n"]*100, 1), "downloaded": done, "total": total,
-                    "remaining": max(0,total-done), "speed": speed, "eta": eta or None, "files": [dict(f) for f in j["files"]], "last_path": j["last_path"], "error": j["error"], "finished": j["finished"], "ok": j["ok"], "fail": j["fail"]}
+            total = sum(j["total_b"]); done_b = sum(j["done_b"]); speed = sum(j["speed"]); eta = max(j["eta"], default=0)
+            return {"job_id": j["id"], "status": j["status"], "percent": round(sum(j["frac"])/j["n"]*100, 1), "downloaded": done_b, "total": total,
+                    "remaining": max(0,total-done_b), "speed": speed, "eta": eta or None, "files": [dict(f) for f in j["files"]], "last_path": j["last_path"], "error": j["error"], "finished": j["finished"], "ok": j["ok"], "fail": j["fail"], "n": j["n"], "cancelled": j["cancelled"], "failures": [dict(f) for f in j["failures"]], "queue": queue, "done": done}
 
     def cancel(self):
         self.cancel_event.set()
@@ -269,7 +345,17 @@ class DownloadManager:
                 return True
         return False
 
+    def reset_status(self):
+        with self.lock:
+            if self.job and not self.job["finished"]:
+                return {"reset": False}
+            self.job = None
+            self.done = None
+            self.changed.set()
+            return {"reset": True}
+
     def shutdown(self):
+        self.closing.set()
         self.cancel()
 
     def _run(self, job):
@@ -278,28 +364,48 @@ class DownloadManager:
             for future in as_completed(futures):
                 pass
         with self.lock:
-            if self.cancel_event.is_set(): job["status"] = "Cancelled"
-            elif job["fail"]: job["status"] = f"{job['ok']} of {job['n']} completed · {job['fail']} failed"
+            cancelled = self.cancel_event.is_set()
+            if cancelled: job["status"] = "Cancelled"
+            elif job["fail"]: job["status"] = f"{job['ok']}/{job['n']} files downloaded · {job['fail']} failed"
             else: job["status"] = "Download successful" if job["n"] == 1 else f"{job['n']} downloads complete"
             job["finished"] = True
+            failures = [] if cancelled else [dict(f) for f in job["failures"]]
+            self.done = {"id": job["id"], "status": job["status"], "ok": job["ok"], "fail": job["fail"], "n": job["n"], "cancelled": job["cancelled"], "failures": failures}
+            self.recent.insert(0, {"id": job["id"], "fmt": job["fmt"], "q": job["q"], "folder": job["folder"], "hevc": job["hevc"],
+                                   "titles": dict(job.get("titles") or {}), "failures": [dict(f) for f in job["failures"]],
+                                   "status": job["status"], "ok": job["ok"], "fail": job["fail"], "n": job["n"]})
+            del self.recent[5:]
+            nxt = None
+            if not self.closing.is_set() and self.queue:
+                nxt = self.queue.pop(0)
+                self.cancel_event.clear()
+                self.job = nxt
             self.changed.set()
+        if nxt:
+            threading.Thread(target=self._run, args=(nxt,), daemon=True).start()
 
     def _one(self, j, idx, url):
         stage = [0]
+        title = [None]
         def update(**kw):
             with self.lock:
                 if self.job is j: j.update(kw); j["updated"] += 1
         def hook(d):
             if self.cancel_event.is_set(): raise yt_dlp.utils.DownloadCancelled()
+            info = d.get("info_dict") or {}
+            if info.get("title"): title[0] = info["title"]
             if d["status"] == "downloading":
                 total=d.get("total_bytes") or d.get("total_bytes_estimate") or 0; done=d.get("downloaded_bytes") or 0
-                parts=len(d.get("info_dict",{}).get("requested_formats") or []) or 1
+                parts=len(info.get("requested_formats") or []) or 1
                 with self.lock:
                     j["frac"][idx]=min(1,(stage[0]+(done/total if total else 0))/parts); j["done_b"][idx]=done; j["total_b"][idx]=total; j["speed"][idx]=d.get("speed") or 0; j["eta"][idx]=d.get("eta") or 0; j["files"][idx]["status"]="Downloading"
+                    if title[0]: j["files"][idx]["title"]=title[0]
                     self.changed.set()
             elif d["status"] == "finished":
                 stage[0] += 1
-                with self.lock: j["files"][idx]["status"]="Processing"
+                with self.lock:
+                    j["files"][idx]["status"]="Processing"
+                    if title[0]: j["files"][idx]["title"]=title[0]
                 self.changed.set()
         try:
             with self.lock:
@@ -317,6 +423,9 @@ class DownloadManager:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info=ydl.extract_info(url,download=True); rd=info.get("requested_downloads") or []; path=rd[0].get("filepath") if rd else None
                 if not path or not os.path.exists(path): path=os.path.splitext(ydl.prepare_filename(info))[0]+(".m4a" if original else ".mp3" if fmt=="MP3" else ".mp4")
+            if info.get("title"): title[0] = info["title"]
+            with self.lock:
+                if self.job is j and title[0]: j["files"][idx]["title"]=title[0]
             if self.cancel_event.is_set(): raise yt_dlp.utils.DownloadCancelled()
             if fmt=="MP4" and hevc:
                 original_size=os.path.getsize(path)
@@ -332,9 +441,20 @@ class DownloadManager:
                 self.history.insert(0,entry); del self.history[HISTORY_LIMIT:]; save_json(HISTORY_FILE,self.history); j["ok"]+=1; j["files"][idx].update(status="Done",title=entry["title"]); j["last_path"]=entry["path"]; j["frac"][idx]=1
                 self.changed.set()
         except (yt_dlp.utils.DownloadCancelled, DownloadCancelled):
-            with self.lock: j["fail"]+=1; j["files"][idx]["status"]="Cancelled"; j["frac"][idx]=0; self.changed.set()
+            with self.lock:
+                j["cancelled"]+=1; j["files"][idx]["status"]="Cancelled"; j["frac"][idx]=0
+                self.changed.set()
         except Exception as ex:
-            with self.lock: j["fail"]+=1; j["files"][idx]["status"]=error_message(ex)[:120]; j["frac"][idx]=1; self.changed.set()
+            if self.cancel_event.is_set():
+                with self.lock:
+                    j["cancelled"]+=1; j["files"][idx]["status"]="Cancelled"; j["frac"][idx]=0
+                    self.changed.set()
+                return
+            reason = error_message(ex)
+            name = (j.get("titles") or {}).get(url) or title[0] or vid_of(url) or url
+            with self.lock:
+                j["fail"]+=1; j["files"][idx].update(status=f"Failed · {reason}", title=name); j["failures"].append({"url":url,"title":name,"reason":reason}); j["frac"][idx]=1
+                self.changed.set()
 
     def _to_hevc(self,path,duration,j,idx):
         out=str(Path(path).with_suffix(".hevc.mp4")); total=(duration or 0)*1_000_000

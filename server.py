@@ -42,6 +42,13 @@ class DownloadRequest(BaseModel):
     folder: str
     hevc: bool = False
     force: bool = False
+    titles: dict[str, str] = {}
+
+class ExpandRequest(BaseModel):
+    url: str
+
+class RetryRequest(BaseModel):
+    job_id: str
 
 class SettingsRequest(BaseModel):
     settings: dict
@@ -69,13 +76,36 @@ def info(req: InfoRequest):
     try: return {"items": manager.info(req.urls, req.format, req.quality, req.hevc)}
     except ValueError as ex: raise HTTPException(400, str(ex))
 
+@app.post("/api/expand")
+def expand(req: ExpandRequest):
+    try: return manager.expand(req.url)
+    except ValueError as ex: raise HTTPException(400, str(ex))
+
 @app.post("/api/download")
 def download(req: DownloadRequest):
-    try: return manager.start(req.urls, req.format, req.quality, req.folder, req.hevc, req.force)
+    try: return manager.start(req.urls, req.format, req.quality, req.folder, req.hevc, req.force, req.titles)
     except (ValueError, OSError) as ex: raise HTTPException(400, str(ex))
+
+@app.post("/api/retry-failed")
+def retry_failed(req: RetryRequest):
+    try:
+        result = manager.retry_failed(req.job_id)
+    except (ValueError, OSError) as ex:
+        raise HTTPException(400, str(ex))
+    if result is None: raise HTTPException(404, "Job not found")
+    return result
+
+@app.delete("/api/queue")
+def clear_queue(): return {"removed": manager.queue_remove()}
+
+@app.delete("/api/queue/{job_id}")
+def remove_queue(job_id: str): return {"removed": manager.queue_remove(job_id)}
 
 @app.post("/api/cancel")
 def cancel(): return {"cancelled": manager.cancel()}
+
+@app.post("/api/reset-status")
+def reset_status(): return manager.reset_status()
 
 @app.get("/api/events")
 async def events():
@@ -164,6 +194,17 @@ def open_folder(req: PathRequest):
     elif sys.platform == "darwin": import subprocess; subprocess.Popen(["open",str(p)])
     else: import subprocess; subprocess.Popen(["xdg-open",str(p)])
     return {"ok":True}
+
+@app.get("/api/clipboard")
+def clipboard():
+    try:
+        import tkinter as tk
+        root=tk.Tk(); root.withdraw()
+        try: text=root.clipboard_get()
+        finally: root.destroy()
+        return {"text": text if isinstance(text,str) else ""}
+    except Exception:
+        return {"text": ""}
 
 @app.post("/api/pick-folder")
 def pick_folder():
