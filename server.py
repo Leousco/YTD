@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from engine import DownloadManager, CONFIG_DIR, load_json, save_json
+from engine import DownloadManager, CONFIG_DIR, load_json, save_json, fmt_key
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "web" / "dist"
@@ -43,6 +43,11 @@ class DownloadRequest(BaseModel):
     hevc: bool = False
     force: bool = False
     titles: dict[str, str] = {}
+
+class DuplicatesRequest(BaseModel):
+    urls: list[str]
+    format: str = "MP3"
+    quality: str = "128 kbps"
 
 class ExpandRequest(BaseModel):
     url: str
@@ -75,6 +80,14 @@ def health(): return {"ok": True}
 def info(req: InfoRequest):
     try: return {"items": manager.info(req.urls, req.format, req.quality, req.hevc)}
     except ValueError as ex: raise HTTPException(400, str(ex))
+
+@app.post("/api/duplicates")
+def duplicates(req: DuplicatesRequest):
+    quality = req.quality
+    if quality == "M4A · Original":
+        from engine import M4A_Q
+        quality = M4A_Q
+    return {"items": manager.find_duplicates(req.urls, req.format, quality)}
 
 @app.post("/api/expand")
 def expand(req: ExpandRequest):

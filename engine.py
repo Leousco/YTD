@@ -16,6 +16,7 @@ import yt_dlp
 CONFIG_DIR = Path.home() / ".streamgrab"
 HISTORY_FILE = CONFIG_DIR / "history.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
+DOWNLOADED_FILE = CONFIG_DIR / "downloaded.json"
 HISTORY_LIMIT = 10
 BATCH_LIMIT = 100
 MAX_WORKERS = 2
@@ -66,6 +67,20 @@ def parse_urls(text):
 def vid_of(url):
     m = VID_RE.search(url or "")
     return m.group(1) if m else url
+
+
+def fmt_key(fmt, quality):
+    """Map (fmt, quality) to the output format key stored in the index.
+
+    MP3 + M4A Original -> "M4A"
+    MP3 + any bitrate  -> "MP3"
+    MP4                -> "MP4"
+    """
+    if fmt == "MP3" and quality == M4A_Q:
+        return "M4A"
+    if fmt == "MP3":
+        return "MP3"
+    return "MP4"
 
 
 def error_message(ex):
@@ -180,6 +195,11 @@ class DownloadCancelled(Exception):
     pass
 
 
+def _index_key(vid, fkey):
+    """Composite key for the downloaded index: '<vid>|<fkey>'."""
+    return f"{vid}|{fkey}"
+
+
 class DownloadManager:
     """Threaded two-worker downloader that publishes serializable job snapshots."""
     def __init__(self):
@@ -197,6 +217,126 @@ class DownloadManager:
         if len(load_json(HISTORY_FILE, [])) > HISTORY_LIMIT:
             save_json(HISTORY_FILE, self.history)
         self.last_path = None
+        # Load the persistent uncapped downloaded index.
+        self._downloaded: dict[str, dict] = {}
+        self._load_downloaded_index()
+
+    # ------------------------------------------------------------------
+    # Downloaded index helpers
+    # ------------------------------------------------------------------
+
+    def _load_downloaded_index(self):
+        """Load downloaded.json and seed it from history entries not yet present."""
+        raw = load_json(DOWNLOADED_FILE, {})
+        if isinstance(raw, dict):
+            self._downloaded = raw
+        else:
+            self._downloaded = {}
+        # Seed from history entries that are absent from the index.
+        changed = False
+        for entry in self.history:
+            efmt = entry.get("format", "")
+            # history stores "M4A", "MP3", or "MP4" already
+            fkey = efmt if efmt in ("M4A", "MP3", "MP4") else "MP3"
+            vid = entry.get("vid") or vid_of(entry.get("url", ""))
+            if not vid:
+                continue
+            k = _index_key(vid, fkey)
+            if k not in self._downloaded:
+                self._downloaded[k] = {
+                    "vid": vid,
+                    "format": fkey,
+                    "title": entry.get("title", ""),
+                    "url": entry.get("url", ""),
+                    "path": entry.get("path", ""),
+                    "time": entry.get("time", ""),
+                }
+                changed = True
+        if changed:
+            save_json(DOWNLOADED_FILE, self._downloaded)
+
+    def _upsert_index(self, vid, fkey, title, url, path, time_str):
+        """Insert or replace a record in the downloaded index (call under lock)."""
+        k = _index_key(vid, fkey)
+        self._downloaded[k] = {
+            "vid": vid,
+            "format": fkey,
+            "title": title,
+            "url": url,
+            "path": path,
+            "time": time_str,
+        }
+        save_json(DOWNLOADED_FILE, self._downloaded)
+
+    def _index_lookup(self, vid, fkey):
+        """Return the index record for (vid, fkey), or None."""
+        return self._downloaded.get(_index_key(vid, fkey))
+
+    # ------------------------------------------------------------------
+    # Duplicate / queue check
+    # ------------------------------------------------------------------
+
+    def find_duplicates(self, urls, fmt, quality):
+        """Return a list of {url, status, title, time, format} for each URL.
+
+        status is one of: "downloaded", "queued", or absent (fresh).
+        Never calls yt-dlp.
+        """
+        fkey = fmt_key(fmt, quality)
+        results = []
+
+        with self.lock:
+            # Build a set of (vid, fkey) pairs that are currently running or queued.
+            queued_pairs: set[tuple[str, str]] = set()
+
+            # Running job: check unfinished files.
+            if self.job and not self.job["finished"]:
+                job_fkey = fmt_key(self.job["fmt"], self.job["q"])
+                for f in self.job["files"]:
+                    if f.get("status") not in ("Done", "Failed", "Cancelled"):
+                        queued_pairs.add((vid_of(f["url"]), job_fkey))
+                    # Also treat files that haven't started yet.
+                    if f.get("status") in ("Reading",):
+                        queued_pairs.add((vid_of(f["url"]), job_fkey))
+
+            # Queued jobs.
+            for qjob in self.queue:
+                qfkey = fmt_key(qjob["fmt"], qjob["q"])
+                for u in qjob["urls"]:
+                    queued_pairs.add((vid_of(u), qfkey))
+
+            for url in urls:
+                vid = vid_of(url)
+                pair = (vid, fkey)
+                if pair in queued_pairs:
+                    # Find title from the running job or queue if possible.
+                    title = ""
+                    if self.job and not self.job["finished"]:
+                        for f in self.job["files"]:
+                            if vid_of(f["url"]) == vid:
+                                title = f.get("title", "")
+                                break
+                    if not title:
+                        rec = self._index_lookup(vid, fkey)
+                        if rec:
+                            title = rec.get("title", "")
+                    results.append({"url": url, "status": "queued", "title": title, "time": "", "format": fkey})
+                else:
+                    rec = self._index_lookup(vid, fkey)
+                    if rec and os.path.exists(rec.get("path", "")):
+                        results.append({
+                            "url": url,
+                            "status": "downloaded",
+                            "title": rec.get("title", ""),
+                            "time": rec.get("time", ""),
+                            "format": fkey,
+                        })
+
+        return results
+
+    # ------------------------------------------------------------------
+    # Settings / history
+    # ------------------------------------------------------------------
 
     def settings_update(self, values):
         with self.lock:
@@ -217,10 +357,14 @@ class DownloadManager:
             return [dict(e, exists=os.path.exists(e.get("path", ""))) for e in self.history if q.lower() in e.get("title", "").lower()]
 
     def delete_history(self, entry_id=None):
+        """Remove history entries. The downloaded index is NOT touched."""
         with self.lock:
-            if entry_id is None: self.history = []
-            else: self.history = [e for i, e in enumerate(self.history) if str(i) != str(entry_id) and e.get("time") != entry_id]
+            if entry_id is None:
+                self.history = []
+            else:
+                self.history = [e for i, e in enumerate(self.history) if str(i) != str(entry_id) and e.get("time") != entry_id]
             save_json(HISTORY_FILE, self.history)
+            # downloaded index is intentionally left intact
 
     def info(self, urls, fmt, quality, hevc=False):
         if quality == "M4A · Original": quality = M4A_Q
@@ -244,11 +388,6 @@ class DownloadManager:
                 except Exception as ex: results[i] = {"url": url, "error": error_message(ex)}
         return results
 
-    def duplicates(self, urls, fmt):
-        keyfmt = "M4A" if fmt == "MP3" else fmt
-        by_vid = {e.get("vid"): e for e in self.history if e.get("format") == keyfmt and os.path.exists(e.get("path", ""))}
-        return [dict(url=u, entry=e) for u in urls if (e := by_vid.get(vid_of(u))) is not None]
-
     def _job(self, urls, fmt, quality, folder, hevc, titles=None):
         titles = titles or {}
         return {"id": os.urandom(8).hex(), "n": len(urls), "total": len(urls), "urls": urls, "fmt": fmt, "q": quality, "folder": folder, "hevc": hevc,
@@ -267,19 +406,75 @@ class DownloadManager:
         if hevc and fmt != "MP4": raise ValueError("HEVC is only available for MP4")
         folder = os.path.abspath(os.path.expanduser(folder))
         os.makedirs(folder, exist_ok=True)
-        dups = self.duplicates(urls, fmt)
-        if dups and not force: return {"duplicates": dups}
+
+        # Everything under the lock so duplicate-check and enqueue are atomic.
         with self.lock:
+            if force:
+                # Skip all duplicate logic.
+                skipped = []
+            else:
+                dup_items = self.find_duplicates(urls, fmt, quality)
+                dup_map = {item["url"]: item for item in dup_items}
+
+                if len(urls) == 1:
+                    url = urls[0]
+                    item = dup_map.get(url)
+                    if item:
+                        if item["status"] == "queued":
+                            title = item.get("title", "")
+                            return {
+                                "started": False,
+                                "skipped": [{"url": url, "title": title, "reason": "Already in the queue"}],
+                            }
+                        # status == "downloaded"
+                        return {
+                            "ask": {
+                                "url": url,
+                                "title": item.get("title", ""),
+                                "time": item.get("time", ""),
+                                "format": item.get("format", ""),
+                            }
+                        }
+                    skipped = []
+                else:
+                    # Batch: split fresh vs skipped.
+                    skipped = []
+                    fresh_urls = []
+                    for url in urls:
+                        item = dup_map.get(url)
+                        if item:
+                            reason = "Already in the queue" if item["status"] == "queued" else "Already downloaded"
+                            skipped.append({
+                                "url": url,
+                                "title": item.get("title", ""),
+                                "reason": reason,
+                            })
+                        else:
+                            fresh_urls.append(url)
+                    urls = fresh_urls
+                    if not urls:
+                        return {"started": False, "skipped": skipped}
+
+            # Enqueue or start.
             job = self._job(urls, fmt, quality, folder, hevc, titles)
             if self.job and not self.job["finished"]:
                 self.queue.append(job)
                 self.changed.set()
-                return {"queued": len(self.queue)}
-            self.cancel_event.clear()
-            self.job = job
-            self.changed.set()
-        threading.Thread(target=self._run, args=(job,), daemon=True).start()
-        return {"job_id": job["id"]}
+                result = {"queued": len(self.queue)}
+            else:
+                self.cancel_event.clear()
+                self.job = job
+                self.changed.set()
+                result = {"job_id": job["id"]}
+
+        if "job_id" in result or "queued" in result:
+            # Only start the thread outside the lock (job was assigned inside).
+            if "job_id" in result:
+                threading.Thread(target=self._run, args=(job,), daemon=True).start()
+            if skipped:
+                result["skipped"] = skipped
+
+        return result
 
     def expand(self, url):
         url = (url or "").strip()
@@ -436,9 +631,21 @@ class DownloadManager:
                         ratios=self.settings.get("hevc_ratios",[])
                         if not isinstance(ratios,list): ratios=[]
                         self.settings_update({"hevc_ratios":(ratios+[final_size/original_size])[-10:]})
-            entry={"title":info.get("title",Path(path).stem),"url":url,"vid":vid_of(url),"format":(Path(path).suffix[1:].upper() or "M4A") if original else fmt,"quality":q,"path":os.path.normpath(path),"size":os.path.getsize(path),"time":datetime.now().isoformat(timespec="seconds")}
+            # Determine format key for history and index.
+            fkey = fmt_key(fmt, q)
+            entry={"title":info.get("title",Path(path).stem),"url":url,"vid":vid_of(url),"format":fkey,"quality":q,"path":os.path.normpath(path),"size":os.path.getsize(path),"time":datetime.now().isoformat(timespec="seconds")}
             with self.lock:
-                self.history.insert(0,entry); del self.history[HISTORY_LIMIT:]; save_json(HISTORY_FILE,self.history); j["ok"]+=1; j["files"][idx].update(status="Done",title=entry["title"]); j["last_path"]=entry["path"]; j["frac"][idx]=1
+                self.history.insert(0,entry); del self.history[HISTORY_LIMIT:]; save_json(HISTORY_FILE,self.history)
+                # Upsert the persistent uncapped index.
+                self._upsert_index(
+                    vid=entry["vid"],
+                    fkey=fkey,
+                    title=entry["title"],
+                    url=entry["url"],
+                    path=entry["path"],
+                    time_str=entry["time"],
+                )
+                j["ok"]+=1; j["files"][idx].update(status="Done",title=entry["title"]); j["last_path"]=entry["path"]; j["frac"][idx]=1
                 self.changed.set()
         except (yt_dlp.utils.DownloadCancelled, DownloadCancelled):
             with self.lock:
